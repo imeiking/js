@@ -62,6 +62,7 @@ const appConfig = {
     title: 'Movy 影视',
     site: SITE,
     tabs: [
+        { name: '① 自检', ext: { selfcheck: 1 } },
         { name: '电影·热门', ext: { url: '/discover/movie?sort_by=popularity.desc', vt: 'movie' } },
         { name: '电影·高分', ext: { url: '/discover/movie?sort_by=vote_average.desc&vote_count.gte=300&vote_average.gte=6', vt: 'movie' } },
         { name: '电影·新片', ext: { url: '/movie/now_playing', vt: 'movie' } },
@@ -268,8 +269,82 @@ async function getConfig() {
     return jsonify(appConfig)
 }
 
+/* ============================ 自检 ============================ */
+
+function errCard(name, detail) {
+    return {
+        vod_id: 'check:' + name,
+        vod_name: name,
+        vod_pic: '',
+        vod_remarks: String(detail || '').substring(0, 120),
+        ext: { id: 0, type: 'movie' },
+    }
+}
+
+async function selfCheck() {
+    const cards = []
+
+    // 1) TMDB 列表接口
+    try {
+        const res = await httpGet(TMDB + '/movie/popular?page=1&language=en')
+        const j = asJson(res && res.data !== undefined ? res.data : res)
+        const n = (j && j.results && j.results.length) || 0
+        cards.push(n ? errCard('[通过] 1/4 列表接口', '取到 ' + n + ' 条数据') : errCard('[失败] 1/4 列表接口', '返回内容无法解析：' + String(res && res.data).substring(0, 60)))
+    } catch (e) {
+        cards.push(errCard('[失败] 1/4 列表接口', e))
+    }
+
+    // 2) 种子接口
+    let seed = ''
+    try {
+        const res = await httpGet(STREAM + '/seed?mediaId=1137888')
+        const j = asJson(res && res.data !== undefined ? res.data : res)
+        seed = (j && j.seed) || ''
+        cards.push(seed ? errCard('[通过] 2/4 种子接口', 'seed 长度 ' + seed.length) : errCard('[失败] 2/4 种子接口', '未返回 seed：' + String(res && res.data).substring(0, 60)))
+    } catch (e) {
+        cards.push(errCard('[失败] 2/4 种子接口', e))
+    }
+
+    // 3) 播放源接口 + 解密
+    let firstUrl = ''
+    try {
+        if (!seed) throw new Error('缺少 seed，跳过')
+        const ext = { id: 1137888, type: 'movie', title: 'The Man with the Bag', year: '2026', imdbId: 'tt16995302', totalSeasons: 0, city: 'miami' }
+        const srcs = await tryProvider('miami', ext, seed)
+        firstUrl = srcs.length ? srcs[0].url : ''
+        cards.push(srcs.length ? errCard('[通过] 3/4 播放源解密', '解出 ' + srcs.length + ' 个清晰度') : errCard('[失败] 3/4 播放源解密', '该片在迈阿密线路无源'))
+    } catch (e) {
+        cards.push(errCard('[失败] 3/4 播放源解密', e))
+    }
+
+    // 4) 播放 CDN 可达性
+    try {
+        if (!firstUrl) throw new Error('无播放地址，跳过')
+        const res = await httpGet(firstUrl)
+        const body = String(res && res.data !== undefined ? res.data : res)
+        if (body.indexOf('#EXTM3U') >= 0) {
+            cards.push(errCard('[通过] 4/4 播放CDN', '清单正常，可直接播放'))
+        } else {
+            cards.push(errCard('[失败] 4/4 播放CDN', '返回非 HLS 清单：' + body.substring(0, 70)))
+        }
+    } catch (e) {
+        cards.push(errCard('[失败] 4/4 播放CDN', '取流失败（多为 CDN 拒绝当前网络）：' + e))
+    }
+
+    return cards
+}
+
 async function getCards(ext) {
     ext = argsify(ext) || {}
+    if (ext.selfcheck) {
+        let list = []
+        try {
+            list = await selfCheck()
+        } catch (e) {
+            list = [errCard('[失败] 自检异常', e)]
+        }
+        return jsonify({ list: list })
+    }
     const page = num(ext.page, 1) || 1
     const path = ext.url || '/discover/movie?sort_by=popularity.desc'
     const vt = ext.vt || (path.indexOf('/discover/tv') >= 0 || path.indexOf('/tv/') >= 0 ? 'tv' : 'movie')
@@ -306,6 +381,11 @@ async function getCards(ext) {
         }
     } catch (e) {
         $print('movy getCards error: ' + e)
+        cards.push(errCard('[加载失败] 列表请求出错', e))
+    }
+
+    if (!cards.length) {
+        cards.push(errCard('[空列表] 接口返回无数据', '该分类第 ' + page + ' 页没有内容，或接口暂时异常'))
     }
 
     return jsonify({ list: cards, page: page })
