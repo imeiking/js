@@ -4,8 +4,11 @@
  * 站点：https://take2tv.org
  * 数据：站内 HTML 列表页 + /api/suggest 搜索 + /api/go 取 TMDB 编号
  * 播放：VixSrc（明文 HLS，master playlist 需 Referer: https://vixsrc.to/）
+ *       playlist 参数不能自己拼：直接沿用播放页 window.streams 里的原始地址再追加 token/expires
+ *        （电影要 b=1，剧集带 b=1 会 403，故按线上原始地址走）
  * 依赖：仅 JSON.parse/stringify 与 $fetch（带全局 fetch 兜底）
- * 导出：getConfig / getCards / getTracks / getPlayinfo / search
+ * 导出：getConfig / getCards / getTracks / getPlayinfo / search（全部兜底，绝不抛错）
+ * 版本：v7 · 2026-12-12
  * ========================================================================== */
 
 var SITE = 'https://take2tv.org'
@@ -13,6 +16,12 @@ var VIX = 'https://vixsrc.to'
 var UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 var PAGE_SIZE = 24
 var TIMEOUT = 12000
+var UAS = [
+    UA,
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1',
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15',
+]
+var lastMeta = { url: '', status: 0, bytes: 0, err: '' }
 
 /* 进程内缓存，避免重复请求（XPTV 反复调度 getTracks/getPlayinfo 时省事） */
 var LIST_CACHE = {}
@@ -113,65 +122,105 @@ function norm(r) {
     return String(r)
 }
 
-async function fetchAny(url, headers) {
-    var h = { 'User-Agent': UA, Accept: '*/*' }
-    if (headers) {
-        for (var k in headers) if (headers[k] != null) h[k] = headers[k]
-    }
-
-    var res = null
-    var err = ''
+async function tryOnce(url, h) {
+    var out = { ok: false, text: '', status: 0, why: '' }
 
     try {
         if (typeof $fetch !== 'undefined' && $fetch) {
+            var r = null
             if (typeof $fetch.get === 'function') {
-                res = await $fetch.get(url, { headers: h, timeout: TIMEOUT })
+                r = await $fetch.get(url, { headers: h, timeout: TIMEOUT })
             } else if (typeof $fetch === 'function') {
-                res = await $fetch(url, { method: 'GET', headers: h, timeout: TIMEOUT })
+                r = await $fetch(url, { method: 'GET', headers: h, timeout: TIMEOUT })
+            }
+            if (r != null) {
+                if (r && typeof r.status === 'number') out.status = r.status
+                else if (r && typeof r.code === 'number') out.status = r.code
+                if (r && typeof r.text === 'function') {
+                    try {
+                        r = await r.text()
+                    } catch (e1) {}
+                }
+                out.text = norm(r)
+                out.ok = !!out.text
+                if (!out.ok) out.why = '空响应'
+                return out
             }
         }
     } catch (e) {
-        err = String(e && e.message ? e.message : e)
+        out.why = '$fetch: ' + String(e && e.message ? e.message : e)
     }
 
-    if (res == null) {
-        try {
-            if (typeof fetch === 'function') {
-                var ctl = null
-                if (typeof AbortController === 'function') {
-                    ctl = new AbortController()
-                    setTimeout(function () {
-                        try {
-                            ctl.abort()
-                        } catch (e) {}
-                    }, TIMEOUT)
-                }
-                var r2 = await fetch(url, { method: 'GET', headers: h, signal: ctl ? ctl.signal : undefined })
-                if (r2 && typeof r2.text === 'function') {
+    try {
+        if (typeof fetch === 'function') {
+            var ctl = null
+            if (typeof AbortController === 'function') {
+                ctl = new AbortController()
+                setTimeout(function () {
                     try {
-                        res = await r2.text()
-                    } catch (e3) {
-                        res = r2
-                    }
-                    if ((res == null || res === '') && r2 && r2.body != null) res = r2
-                } else {
-                    res = r2
-                }
+                        ctl.abort()
+                    } catch (e) {}
+                }, TIMEOUT)
             }
-        } catch (e4) {
-            err = String(e4 && e4.message ? e4.message : e4)
+            var r2 = await fetch(url, { method: 'GET', headers: h, signal: ctl ? ctl.signal : undefined })
+            if (r2 && typeof r2.status === 'number') out.status = r2.status
+            var t2 = ''
+            if (r2 && typeof r2.text === 'function') {
+                try {
+                    t2 = await r2.text()
+                } catch (e3) {}
+            }
+            if (!t2) t2 = norm(r2)
+            out.text = t2
+            out.ok = !!t2
+            if (!out.ok) out.why = 'HTTP ' + out.status + ' 空响应'
+            return out
         }
+    } catch (e4) {
+        out.why = 'fetch: ' + String(e4 && e4.message ? e4.message : e4)
     }
 
-    if (res && typeof res === 'object' && typeof res.text === 'function') {
-        try {
-            res = await res.text()
-        } catch (e5) {}
+    if (!out.why) out.why = '无可用网络能力'
+    return out
+}
+
+/* 统一请求：依次换 UA 重试，全部失败才返回空串，并把诊断信息留在 lastMeta */
+async function fetchAny(url, headers) {
+    var merged = { Accept: '*/*' }
+    if (headers) {
+        for (var k in headers) if (headers[k] != null) merged[k] = headers[k]
     }
 
-    var text = norm(res)
-    if (!text && err) LAST_ERR = err
-    return text
+    var last = { url: url, status: 0, bytes: 0, err: '' }
+    for (var i = 0; i < UAS.length; i++) {
+        var h = {}
+        for (var kk in merged) h[kk] = merged[kk]
+        if (!h['User-Agent']) h['User-Agent'] = UAS[i]
+        if (i > 0) h['Cache-Control'] = 'no-cache'
+
+        var got = await tryOnce(url, h)
+        last.status = got.status
+        last.bytes = got.text ? got.text.length : 0
+        last.err = got.why
+        if (got.ok) {
+            lastMeta = { url: url, status: got.status, bytes: last.bytes, err: '' }
+            return got.text
+        }
+        if (got.status === 404) break
+    }
+
+    lastMeta = last
+    return ''
+}
+
+function diagWhy() {
+    var m = lastMeta || {}
+    var host = String(m.url || '').replace(/^https?:\/\//, '')
+    var bits = []
+    if (m.status) bits.push('HTTP ' + m.status)
+    if (m.bytes) bits.push(m.bytes + 'B')
+    if (m.err) bits.push(m.err)
+    return cut(host + (bits.length ? ' · ' + bits.join(' · ') : ''), 100)
 }
 
 /* 站点 HTML（带 hv 反爬 cookie；被拦时重试一次） */
@@ -196,6 +245,8 @@ async function htmlGet(path) {
 
 function isBlocked(html) {
     if (!html) return true
+    /* 只要出现卡片容器就一定是正常页（站点会把反爬脚本内联进正常页，不能只看关键字） */
+    if (html.indexOf('bf-card') >= 0) return false
     if (html.length < 800) return true
     return (
         html.indexOf('Quick check') >= 0 ||
@@ -315,7 +366,7 @@ var TABS = [
     { name: '犯罪', path: '/genre/crime' },
 ]
 
-function getConfig() {
+function xGetconfig() {
     var tabs = []
     for (var i = 0; i < TABS.length; i++) tabs.push({ name: TABS[i].name, ext: { path: TABS[i].path, page: 1 } })
     return JSON.stringify({
@@ -328,7 +379,7 @@ function getConfig() {
 
 /* ============================ 列表 ============================ */
 
-async function getCards(ext) {
+async function xGetcards(ext) {
     ext = asJson(ext) || {}
     var page = num(ext.page, 1) || 1
     if (page < 1) page = 1
@@ -451,7 +502,7 @@ async function vidsrcMeta(type, tmdb) {
 
 /* ============================ 分集 ============================ */
 
-async function getTracks(ext) {
+async function xGettracks(ext) {
     ext = asJson(ext) || {}
     var slug = String(ext.id || '')
     if (!slug) return JSON.stringify({ list: [] })
@@ -542,6 +593,30 @@ function isCF(html) {
     return !!html && (html.indexOf('Just a moment') >= 0 || html.indexOf('cf-browser-verification') >= 0 || html.indexOf('cf_chl') >= 0)
 }
 
+function parseStreams(html) {
+    var m = /window\.streams\s*=\s*(\[[\s\S]*?\]);/.exec(html || '')
+    if (!m) return []
+    var arr = null
+    try {
+        arr = JSON.parse(m[1])
+    } catch (e) {}
+    var out = []
+    if (arr && arr.length) {
+        for (var i = 0; i < arr.length; i++) {
+            var u = arr[i] && arr[i].url ? String(arr[i].url) : ''
+            if (u.indexOf('http') !== 0) continue
+            if (u.indexOf('/playlist/') < 0) continue
+            out.push(u)
+        }
+    }
+    return out
+}
+
+function withTok(u, tok, exp) {
+    var sep = u.indexOf('?') >= 0 ? '&' : '?'
+    return u + sep + 'token=' + tok + '&expires=' + exp
+}
+
 function pickToken(html) {
     var t = /'token'\s*:\s*'([^']+)'/.exec(html) || /"token"\s*:\s*"([^"]+)"/.exec(html)
     var x = /'expires'\s*:\s*'?(\d+)'?/.exec(html) || /"expires"\s*:\s*"?(\d+)"?/.exec(html)
@@ -593,10 +668,24 @@ async function vixsrcResolve(ext) {
             continue
         }
 
+        /* 直接沿用播放页里 window.streams 的原始地址再拼 token：
+           不同片对参数要求不同（电影要 b=1，剧集带 b=1 反而 403），不能自己拼 */
+        var urls = []
+        var streams = parseStreams(page)
+        for (var si = 0; si < streams.length; si++) {
+            var u1 = withTok(streams[si], p.token, p.expires)
+            if (urls.indexOf(u1) < 0) urls.push(u1)
+        }
         var base = VIX + '/playlist/' + p.vid
         var q = 'token=' + p.token + '&expires=' + p.expires
+        var extra = [base + '?cf=1&' + q, base + '?b=1&cf=1&' + q, base + '?cf=0&' + q]
+        for (var ei = 0; ei < extra.length; ei++) {
+            if (urls.indexOf(extra[ei]) < 0) urls.push(extra[ei])
+        }
+        urls = urls.slice(0, 4)
+
         return {
-            urls: [base + '?cf=1&' + q, base + '?cf=0&' + q],
+            urls: urls,
             headers: { 'User-Agent': UA, Referer: VIX + '/' },
             lang: langs[i],
         }
@@ -605,7 +694,7 @@ async function vixsrcResolve(ext) {
     throw new Error(lastErr || '取不到播放地址')
 }
 
-async function getPlayinfo(ext) {
+async function xGetplayinfo(ext) {
     ext = asJson(ext) || {}
     var slug = String(ext.id || '')
     var name = String(ext.name || '')
@@ -625,7 +714,11 @@ async function getPlayinfo(ext) {
         return JSON.stringify({
             urls: r.urls,
             headers: r.headers,
-            labels: ['线路1 · 主用', '线路2 · 备用'],
+            labels: (function (n) {
+                var a = []
+                for (var i = 0; i < n; i++) a.push('线路' + (i + 1) + (i === 0 ? ' · 主用' : ' · 备用'))
+                return a
+            })((r.urls || []).length),
             msg: (name ? name + ' ｜ ' : '') + 'Take2TV · VixSrc(' + r.lang + ')',
         })
     } catch (e) {
@@ -675,7 +768,7 @@ function cardsFromSuggest(arr) {
     return out
 }
 
-async function search(ext) {
+async function xSearch(ext) {
     ext = asJson(ext) || {}
     var text = String(ext.text || ext.wd || ext.keyword || ext.q || '').trim()
     if (!text) return JSON.stringify({ list: [] })
@@ -700,4 +793,61 @@ async function search(ext) {
     } catch (e) {}
 
     return JSON.stringify({ list: [diagCard('[无结果]', '未找到「' + cut(text, 24) + '」')] })
+}
+/* ============================ 对外导出（全兜底，绝不抛错） ============================ */
+
+function errMsg(e) {
+    var m = String(e && e.message ? e.message : e)
+    return cut(m || '未知错误', 90)
+}
+
+function getConfig() {
+    try {
+        return xGetconfig()
+    } catch (e) {
+        return JSON.stringify({
+            ver: 1,
+            title: 'Take2TV',
+            site: SITE,
+            tabs: [{ name: '热门 Trending', ext: { path: '/trending', page: 1 } }],
+        })
+    }
+}
+
+async function getCards(ext) {
+    var out = ''
+    try {
+        out = await xGetcards(ext)
+    } catch (e) {
+        return JSON.stringify({ list: [diagCard('[加载失败]', errMsg(e))] })
+    }
+    var j = asJson(out)
+    if (j && j.list && j.list.length) return out
+    return JSON.stringify({ list: [diagCard('[列表为空]', diagWhy() || '站点未返回卡片')] })
+}
+
+async function getTracks(ext) {
+    try {
+        return await xGettracks(ext)
+    } catch (e) {
+        return JSON.stringify({
+            list: [{ title: '提示', tracks: [{ name: '[分集加载失败] ' + errMsg(e), ext: {} }] }],
+        })
+    }
+}
+
+async function getPlayinfo(ext) {
+    try {
+        return await xGetplayinfo(ext)
+    } catch (e) {
+        return JSON.stringify({ urls: [], msg: '[播放失败] ' + errMsg(e) })
+    }
+}
+
+async function search(ext) {
+    try {
+        return await xSearch(ext)
+    } catch (e) {
+        return JSON.stringify({ list: [diagCard('[搜索失败]', errMsg(e) + ' · ' + diagWhy())] })
+    }
 }
