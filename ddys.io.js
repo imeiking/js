@@ -387,11 +387,12 @@ async function getTracks(ext) {
                 msg: pack.download.length ? '暂无在线线路（站点只提供网盘资源）' : '暂无可用播放线路',
             })
         }
-        /* 探活：把能连上的排前面，连不上的标注出来，避免默认线路是死链 */
+        /* 探活：把能连上的排前面，连不上的标注出来，避免默认线路是死链。
+           限 1.2 秒，超时就当未知，不能为了排序把分集列表拖住 */
         if (routes.length > 0) {
             var checks = []
             for (var i = 0; i < routes.length; i++) {
-                checks.push(raceTimeout(hprobe(routes[i].eps[0].url), 4000))
+                checks.push(raceTimeout(hprobe(routes[i].eps[0].url), 1200))
             }
             var alive = await Promise.all(checks)
             var scored = []
@@ -417,6 +418,8 @@ async function getTracks(ext) {
             for (var e = 0; e < routes[g].eps.length; e++) {
                 tracks.push({
                     name: routes[g].eps[e].name,
+                    /* 同时给 url：有的 XPTV 版本会直接拿它播放，不回调 getPlayinfo */
+                    url: routes[g].eps[e].url,
                     ext: {
                         id: slug,
                         url: routes[g].eps[e].url,
@@ -438,32 +441,57 @@ async function getTracks(ext) {
 async function getPlayinfo(ext) {
     ext = asJson(ext)
     var url = String(ext.url || '')
-    var slug = String(ext.id || '')
+    var slug = String(ext.id || ext.slug || '')
+    /* ei 是 0 基下标；有些调用方只给 1 基的 ep，或者干脆什么都不给，
+       这时默认取第 1 集，不能因为缺下标就返回空地址 */
     var ei = num(ext.ei, -1)
-    if (!url && !slug) return JSON.stringify({ urls: [], msg: '缺少播放地址' })
+    if (ei < 0 && ext.ep !== undefined) ei = num(ext.ep, 1) - 1
+    if (ei < 0) ei = 0
+    if (!url && !slug) return JSON.stringify({ urls: [], msg: '缺少影片标识' })
 
-    var urls = []
+    var cands = []
     var seen = {}
     function push(u) {
         u = String(u || '')
         if (!u || seen[u]) return
         seen[u] = 1
-        if (urls.length < 4) urls.push(u)
+        if (cands.length < 4) cands.push(u)
     }
     push(url)
 
-    /* 同集多线路备胎：主线路挂了播放器可以自动换下一条 */
-    if (slug && ei >= 0) {
+    /* 没有直接给地址（或想补备胎）时，回站点资源接口自己取；
+       带超时保护，避免慢站点把播放请求拖死 */
+    if (slug) {
         try {
-            var pack = await fetchRoutes(slug)
-            for (var i = 0; i < pack.routes.length; i++) {
-                var eps = pack.routes[i].eps
-                if (eps[ei]) push(eps[ei].url)
+            var pack = await raceTimeout(fetchRoutes(slug), 3500)
+            if (pack && pack.routes) {
+                for (var i = 0; i < pack.routes.length; i++) {
+                    var eps = pack.routes[i].eps
+                    var pick = eps[ei] || eps[0]
+                    if (pick) push(pick.url)
+                }
             }
         } catch (e) {}
     }
 
-    if (!urls.length) return JSON.stringify({ urls: [], msg: '没有可用的播放地址' })
+    if (!cands.length) return JSON.stringify({ urls: [], msg: '该片暂无在线播放线路（可能只有网盘资源）' })
+
+    var urls = cands
+    /* 不是用户指定地址时，先花最多 1.2 秒探活，把连得上的线路排到最前，
+       免得默认送到一条地区受限的线路上，看起来像“没有播放地址” */
+    if (!url && cands.length > 1) {
+        var ps = []
+        for (var q = 0; q < cands.length; q++) ps.push(raceTimeout(hprobe(cands[q]), 1200))
+        var alive = await Promise.all(ps)
+        var order = []
+        for (var w = 0; w < cands.length; w++) order.push({ u: cands[w], a: alive[w], i: w })
+        order.sort(function (x, y) {
+            var d = (y.a === 1 ? 2 : y.a === 0 ? 1 : 0) - (x.a === 1 ? 2 : x.a === 0 ? 1 : 0)
+            return d !== 0 ? d : x.i - y.i
+        })
+        urls = []
+        for (var z = 0; z < order.length; z++) urls.push(order[z].u)
+    }
     var headers = {
         'User-Agent': UA,
         Accept: '*/*',
