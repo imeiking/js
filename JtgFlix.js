@@ -11,10 +11,11 @@
  *         GET https://vidnest.pro/api/stream/v1/movie/{id}
  * -----------------------------------
  * 播放优化：
- *   1. 取流时先解析主清单，直接给 1080p 档分清单，避免播放器默认拉 4K
- *   2. 主清单取不到会重试一次；仍失败则抛出可读错误，交另一条线路
- *   3. 线路2 优先 720p 档（其 CDN 偏慢，低码率起播更快）
- *   4. AC3 音轨会在提示里标出，方便判断"有画面没声音"
+ *   1. 线路1 主清单必须排第一：punkflix 的音轨是独立音频组
+ *      （#EXT-X-MEDIA，AAC 立体声），只给分清单会变成"有画面没声音"
+ *   2. 分清单（1080p）作为第二候选，主清单 502 时兜底
+ *   3. 主清单取不到会重试一次；仍失败则抛出可读错误，交另一条线路
+ *   4. 线路2 优先 720p 档（其 CDN 偏慢，低码率起播更快）
  * -----------------------------------
  * 兼容性：只用 JSON.parse / JSON.stringify 与 $fetch，
  *         不依赖 jsonify / argsify / $print / Buffer / TextDecoder
@@ -524,7 +525,12 @@ async function playPf(ext, id, isTv, s, e) {
     }
     var q0 = await quickUrls(st.hls, heads)
     if (!q0.live) throw new Error('Cinezo CDN 无响应（502/超时）')
-    var urls = q0.urls.slice(0)
+    // 关键：punkflix 的音轨是独立音频组（#EXT-X-MEDIA），
+    // 直接给分清单会只剩画面没有声音，所以主清单必须排第一
+    var urls = [st.hls]
+    for (var i = 0; i < q0.urls.length; i++) {
+        if (q0.urls[i] !== st.hls) urls.push(q0.urls[i])
+    }
 
     // 直链文件作为最后兜底（仅 mp4/mov 容器，mkv 播放器多不支持）
     var ct = String(j.container || '').toLowerCase()
@@ -534,8 +540,6 @@ async function playPf(ext, id, isTv, s, e) {
     var tags = []
     if (j.title) tags.push(j.title)
     if (q.resolution) tags.push(q.resolution)
-    var an = audioNote(j.audio)
-    if (an) tags.push(an)
     if ((j.subtitles || []).length) tags.push((j.subtitles || []).length + ' 字幕')
     return { urls: urls, headers: heads, msg: tags.join(' ｜ ') }
 }
