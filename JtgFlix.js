@@ -144,7 +144,6 @@ function getConfig() {
         title: 'JtgFlix',
         site: 'https://jtgflix.xyz',
         tabs: [
-            { name: '① 自检', ext: { check: 1 } },
             { name: '电影·热门', ext: { path: '/movie/popular', type: 'movie' } },
             { name: '电影·高分', ext: { path: '/movie/top_rated', type: 'movie' } },
             { name: '电影·新片', ext: { path: '/movie/now_playing', type: 'movie' } },
@@ -189,81 +188,6 @@ function diagCard(name, detail) {
         vod_remarks: String(detail || '').substring(0, 150),
         ext: { id: 0, type: 'movie' },
     }
-}
-
-/* ============================ 自检 ============================ */
-
-async function selfCheck() {
-    var cards = []
-
-    // 1) TMDB 列表
-    try {
-        var r1 = await tmdb('/movie/popular?page=1')
-        var n1 = (r1 && r1.results && r1.results.length) || 0
-        cards.push(
-            n1
-                ? diagCard('[通过] 1/5 TMDB 列表', n1 + ' 条 ｜ ' + tmdbHost.replace('https://', ''))
-                : diagCard('[失败] 1/5 TMDB 列表', '返回无 results')
-        )
-    } catch (e) {
-        cards.push(diagCard('[失败] 1/5 TMDB 列表', e))
-    }
-
-    // 2) TMDB 剧集详情（取季数）
-    try {
-        var r2 = await tmdb('/tv/1399')
-        var s2 = (r2 && r2.seasons && r2.seasons.length) || 0
-        cards.push(
-            s2 ? diagCard('[通过] 2/5 TMDB 详情', '季数 ' + s2) : diagCard('[失败] 2/5 TMDB 详情', '无 seasons')
-        )
-    } catch (e) {
-        cards.push(diagCard('[失败] 2/5 TMDB 详情', e))
-    }
-
-    // 3) punkflix 电影源
-    var hls = ''
-    try {
-        var m3 = await punk(550, 'movie', 1, 1)
-        hls = (m3.json.stream && m3.json.stream.hls) || ''
-        cards.push(
-            hls
-                ? diagCard('[通过] 3/5 电影取源', (m3.json.title || '') + ' ｜ ' + ((m3.json.quality || {}).resolution || ''))
-                : diagCard('[失败] 3/5 电影取源', 'HTTP ' + m3.status + ' ｜ 无 hls')
-        )
-    } catch (e) {
-        cards.push(diagCard('[失败] 3/5 电影取源', e))
-    }
-
-    // 4) punkflix 剧集源
-    try {
-        var t4 = await punk(1399, 'tv', 1, 1)
-        var h4 = (t4.json.stream && t4.json.stream.hls) || ''
-        cards.push(
-            h4
-                ? diagCard('[通过] 4/5 剧集取源', (t4.json.title || '') + ' ｜ S01E01')
-                : diagCard('[失败] 4/5 剧集取源', 'HTTP ' + t4.status + ' ｜ 无 hls')
-        )
-    } catch (e) {
-        cards.push(diagCard('[失败] 4/5 剧集取源', e))
-    }
-
-    // 5) m3u8 主清单可读
-    try {
-        if (!hls) throw new Error('上一步没拿到 hls，跳过')
-        var mr = await $fetch.get(hls, { headers: punkHeaders('/embed/movie/550') })
-        var mt = String(bodyOf(mr))
-        var vs = mt.split('#EXT-X-STREAM-INF').length - 1
-        var okList = mt.indexOf('#EXTM3U') >= 0
-        cards.push(
-            okList && vs > 0
-                ? diagCard('[通过] 5/5 清单可读', vs + ' 个清晰度 ｜ HTTP ' + statusOf(mr))
-                : diagCard('[失败] 5/5 清单可读', 'HTTP ' + statusOf(mr) + ' ｜ ' + headOf(mr))
-        )
-    } catch (e) {
-        cards.push(diagCard('[失败] 5/5 清单可读', e))
-    }
-
-    return cards
 }
 
 /* ============================ 站点 HTML 兜底 ============================ */
@@ -314,16 +238,6 @@ async function htmlCards(type) {
 
 async function getCards(ext) {
     ext = asJson(ext) || {}
-
-    if (ext.check) {
-        var list0 = []
-        try {
-            list0 = await selfCheck()
-        } catch (e) {
-            list0 = [diagCard('[失败] 自检异常', e)]
-        }
-        return JSON.stringify({ list: list0 })
-    }
 
     var page = num(ext.page, 1) || 1
     var type = ext.type === 'tv' ? 'tv' : 'movie'
