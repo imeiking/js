@@ -676,6 +676,394 @@ async function hgCall(path, bodyObj) {
 
 /* ============================ 列表 ============================ */
 
+/* ============================ 封面解密 ============================
+ * 站点的封面图在 CDN 上是 AES-128-CBC 加密后的密文
+ * （前端 static/web/js/plugins/crypto-image-protocol.js 里 decryptKey/decryptIV 为 16 字符 ASCII）
+ * 播放器拿到密文必然解码失败 → 这里在扩展内解密后以 data: URI 内联给 vod_pic
+ * 若无二进制取图能力或解密失败，自动退回原 URL（即老行为，不会更糟）
+ */
+
+var COVER_ON = true
+var COVER_KEY = 'f5d965df75336270'
+var COVER_IV = '97b60394abc2fbe1'
+var COVER_MAX = 800 * 1024 // 单图上限（密文字节数），超出不内联（3MB 级 PNG 原图会跳过）
+var COVER_BUDGET = 14 * 1024 * 1024 // 单次返回的内联总量上限，防止列表 JSON 过大
+var COVER_WORKERS = 10 // 并发下载/解密数
+
+var Aes128 = (function () {
+    var SBOX = new Array(256)
+    var INV = new Array(256)
+    var M9 = new Array(256)
+    var M11 = new Array(256)
+    var M13 = new Array(256)
+    var M14 = new Array(256)
+    var RCON = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36]
+
+    function xtime(a) {
+        a <<= 1
+        return (a & 0xff) ^ (a & 0x100 ? 0x1b : 0)
+    }
+    function gmul(a, b) {
+        var p = 0
+        while (b) {
+            if (b & 1) p ^= a
+            a = xtime(a)
+            b >>= 1
+        }
+        return p & 0xff
+    }
+
+    var built = false
+    function build() {
+        if (built) return
+        // S 盒
+        var p = 1,
+            q = 1
+        do {
+            p = p ^ ((p << 1) & 0xff) ^ (p & 0x80 ? 0x1b : 0)
+            p &= 0xff
+            q ^= q << 1
+            q ^= q << 2
+            q ^= q << 4
+            q &= 0xff
+            if (q & 0x80) q ^= 0x09
+            var x = (q ^ ((q << 1) | (q >> 7)) ^ ((q << 2) | (q >> 6)) ^ ((q << 3) | (q >> 5)) ^ ((q << 4) | (q >> 4))) & 0xff
+            SBOX[p] = (x ^ 0x63) & 0xff
+        } while (p !== 1)
+        SBOX[0] = 0x63
+        for (var i = 0; i < 256; i++) INV[SBOX[i]] = i
+        for (var j = 0; j < 256; j++) {
+            M9[j] = gmul(j, 9)
+            M11[j] = gmul(j, 11)
+            M13[j] = gmul(j, 13)
+            M14[j] = gmul(j, 14)
+        }
+        built = true
+    }
+
+    function expand(key) {
+        build()
+        var w = new Array(176)
+        for (var i = 0; i < 16; i++) w[i] = key[i] & 0xff
+        for (var i2 = 16; i2 < 176; i2 += 4) {
+            var a = w[i2 - 4],
+                b = w[i2 - 3],
+                c = w[i2 - 2],
+                d = w[i2 - 1]
+            if (i2 % 16 === 0) {
+                var t = a
+                a = SBOX[b] ^ RCON[i2 / 16 - 1]
+                b = SBOX[c]
+                c = SBOX[d]
+                d = SBOX[t]
+            }
+            w[i2] = w[i2 - 16] ^ a
+            w[i2 + 1] = w[i2 - 15] ^ b
+            w[i2 + 2] = w[i2 - 14] ^ c
+            w[i2 + 3] = w[i2 - 13] ^ d
+        }
+        return w
+    }
+
+    // AES-128 单块解密（输入 16 字节数组，返回 16 字节数组）
+    function decBlock(input, rk) {
+        build()
+        var s = new Array(16)
+        var i
+        for (i = 0; i < 16; i++) s[i] = input[i] ^ rk[160 + i]
+        for (var round = 9; round >= 1; round--) {
+            // InvShiftRows + InvSubBytes + AddRoundKey + InvMixColumns
+            var t = s.slice(0)
+            for (var c = 0; c < 4; c++) {
+                for (var r = 0; r < 4; r++) {
+                    s[c * 4 + r] = INV[t[((c - r + 4) % 4) * 4 + r]] ^ rk[round * 16 + c * 4 + r]
+                }
+            }
+            var o = s.slice(0)
+            for (var c2 = 0; c2 < 4; c2++) {
+                var a0 = o[c2 * 4],
+                    a1 = o[c2 * 4 + 1],
+                    a2 = o[c2 * 4 + 2],
+                    a3 = o[c2 * 4 + 3]
+                s[c2 * 4] = M14[a0] ^ M11[a1] ^ M13[a2] ^ M9[a3]
+                s[c2 * 4 + 1] = M9[a0] ^ M14[a1] ^ M11[a2] ^ M13[a3]
+                s[c2 * 4 + 2] = M13[a0] ^ M9[a1] ^ M14[a2] ^ M11[a3]
+                s[c2 * 4 + 3] = M11[a0] ^ M13[a1] ^ M9[a2] ^ M14[a3]
+            }
+        }
+        var t2 = s.slice(0)
+        for (var c3 = 0; c3 < 4; c3++) {
+            for (var r2 = 0; r2 < 4; r2++) {
+                s[c3 * 4 + r2] = INV[t2[((c3 - r2 + 4) % 4) * 4 + r2]] ^ rk[c3 * 4 + r2]
+            }
+        }
+        return s
+    }
+
+    function cbcDecrypt(bytes, keyStr, ivStr) {
+        var key = []
+        var iv = []
+        var i
+        for (i = 0; i < 16; i++) key.push(keyStr.charCodeAt(i) & 0xff)
+        for (i = 0; i < 16; i++) iv.push(ivStr.charCodeAt(i) & 0xff)
+        var rk = expand(key)
+        var n = bytes.length - (bytes.length % 16)
+        var out = new Array(n)
+        var prev = iv
+        for (var off = 0; off < n; off += 16) {
+            var blk = new Array(16)
+            for (i = 0; i < 16; i++) blk[i] = bytes[off + i]
+            var dec = decBlock(blk, rk)
+            for (i = 0; i < 16; i++) out[off + i] = dec[i] ^ prev[i]
+            prev = blk
+        }
+        // PKCS7 去填充
+        if (n > 0) {
+            var pad = out[n - 1]
+            if (pad >= 1 && pad <= 16) {
+                var ok = true
+                for (i = n - pad; i < n; i++) if (out[i] !== pad) ok = false
+                if (ok) out.length = n - pad
+            }
+        }
+        return out
+    }
+
+    return { cbc: cbcDecrypt }
+})()
+
+var B64CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+
+function toBase64(bytes) {
+    var out = []
+    var chunk = []
+    var i = 0
+    var len = bytes.length
+    while (i + 2 < len) {
+        var a = bytes[i],
+            b = bytes[i + 1],
+            c = bytes[i + 2]
+        chunk.push(
+            B64CHARS.charAt(a >> 2) +
+                B64CHARS.charAt(((a & 3) << 4) | (b >> 4)) +
+                B64CHARS.charAt(((b & 15) << 2) | (c >> 6)) +
+                B64CHARS.charAt(c & 63)
+        )
+        i += 3
+        if (chunk.length >= 4096) {
+            out.push(chunk.join(''))
+            chunk = []
+        }
+    }
+    if (len - i === 1) {
+        var a2 = bytes[i]
+        chunk.push(B64CHARS.charAt(a2 >> 2) + B64CHARS.charAt((a2 & 3) << 4) + '==')
+    } else if (len - i === 2) {
+        var a3 = bytes[i],
+            b3 = bytes[i + 1]
+        chunk.push(
+            B64CHARS.charAt(a3 >> 2) +
+                B64CHARS.charAt(((a3 & 3) << 4) | (b3 >> 4)) +
+                B64CHARS.charAt((b3 & 15) << 2) +
+                '='
+        )
+    }
+    if (chunk.length) out.push(chunk.join(''))
+    return out.join('')
+}
+
+// 把各种取图返回值统一成字节数组；拿不到就返回 null
+function bytesOf(res) {
+    if (!res) return null
+    if (typeof res === 'string') {
+        if (!res.length) return null
+        var arr = new Array(res.length)
+        for (var i = 0; i < res.length; i++) arr[i] = res.charCodeAt(i) & 0xff
+        return arr
+    }
+    if (typeof ArrayBuffer !== 'undefined' && res instanceof ArrayBuffer) {
+        return Array.prototype.slice.call(new Uint8Array(res))
+    }
+    if (typeof Uint8Array !== 'undefined' && res instanceof Uint8Array) {
+        return Array.prototype.slice.call(res)
+    }
+    if (res.length && typeof res[0] === 'number') return Array.prototype.slice.call(res)
+    if (res.byteLength && res.buffer) return Array.prototype.slice.call(new Uint8Array(res.buffer))
+    if (res.data) return bytesOf(res.data)
+    if (res.body) return bytesOf(res.body)
+    return null
+}
+
+var B64MAP = (function () {
+    var m = new Array(128)
+    for (var i = 0; i < 128; i++) m[i] = -1
+    for (var j = 0; j < B64CHARS.length; j++) m[B64CHARS.charCodeAt(j)] = j
+    return m
+})()
+
+// base64 → 字节数组（不是合法 base64 就返回 null）
+function fromBase64(str) {
+    if (!str) return null
+    str = String(str).replace(/[\r\n\t ]/g, '')
+    if (str.length < 16 || str.length % 4 !== 0) return null
+    var pad = 0
+    if (str.charAt(str.length - 1) === '=') pad++
+    if (str.charAt(str.length - 2) === '=') pad++
+    var n = (str.length / 4) * 3 - pad
+    var out = new Array(n)
+    var o = 0
+    for (var i = 0; i < str.length; i += 4) {
+        var a = B64MAP[str.charCodeAt(i)]
+        var b = B64MAP[str.charCodeAt(i + 1)]
+        var c = B64MAP[str.charCodeAt(i + 2)]
+        var d = B64MAP[str.charCodeAt(i + 3)]
+        if (a < 0 || b < 0) return null
+        out[o++] = (a << 2) | (b >> 4)
+        if (c >= 0 && o < n) out[o++] = ((b & 15) << 4) | (c >> 2)
+        if (d >= 0 && o < n) out[o++] = ((c & 3) << 6) | d
+    }
+    if (o !== n) out.length = o
+    return out
+}
+
+// 把一次取图结果（字符串 / 二进制 / 包了一层 data 的对象）拆成若干候选字节数组
+function coverCandidates(res) {
+    var out = []
+    if (!res) return out
+    if (typeof res === 'string') {
+        if (res.length < 128) return out
+        var raw = new Array(res.length)
+        for (var i = 0; i < res.length; i++) raw[i] = res.charCodeAt(i) & 0xff
+        out.push(raw)
+        var b = fromBase64(res)
+        if (b) out.push(b)
+        return out
+    }
+    if (res.data && typeof res.data === 'string') return coverCandidates(res.data)
+    var bytes = bytesOf(res)
+    if (bytes) out.push(bytes)
+    return out
+}
+
+// 密文 → data URI；解不开返回 ''
+function decryptCover(bytes) {
+    if (!bytes || bytes.length < 128 || bytes.length > COVER_MAX) return ''
+    if (bytes.length % 16 !== 0) return ''
+    var pt
+    try {
+        pt = Aes128.cbc(bytes, COVER_KEY, COVER_IV)
+    } catch (e) {
+        return ''
+    }
+    if (!pt || pt.length < 128) return ''
+    var mime = ''
+    if (pt[0] === 0xff && pt[1] === 0xd8) mime = 'image/jpeg'
+    else if (pt[0] === 0x89 && pt[1] === 0x50 && pt[2] === 0x4e && pt[3] === 0x47) mime = 'image/png'
+    if (!mime) return ''
+    return 'data:' + mime + ';base64,' + toBase64(pt)
+}
+
+var _byteStyle = 0
+
+// 单次取图：优先用 XPTV 的 $fetch.download（返回 base64），再依次退化
+async function fetchCover(url) {
+    var h = {
+        'User-Agent': UA,
+        Accept: 'image/avif,image/webp,image/*,*/*;q=0.8',
+        Referer: BASE + '/',
+    }
+    var styles = [
+        async function () {
+            if (!$fetch || typeof $fetch.download !== 'function') return null
+            var r = await $fetch.download(url, { headers: h, redirect: 'follow' })
+            var o = typeof r === 'string' ? JSON.parse(r) : r
+            return o && o.data ? o.data : null
+        },
+        async function () {
+            return $fetch(url, { headers: h, responseType: 'base64' })
+        },
+        async function () {
+            return $fetch(url, { headers: h, responseType: 'arraybuffer' })
+        },
+        async function () {
+            return $fetch.get ? $fetch.get(url, { headers: h, responseType: 'arraybuffer' }) : null
+        },
+        async function () {
+            return $fetch(url, { headers: h })
+        },
+        async function () {
+            return fetch(url, { headers: h })
+        },
+    ]
+    var start = _byteStyle
+    for (var pass = 0; pass < styles.length; pass++) {
+        var idx = (start + pass) % styles.length
+        var r = null
+        try {
+            r = await styles[idx]()
+        } catch (e) {
+            continue
+        }
+        var cands = coverCandidates(r)
+        for (var k = 0; k < cands.length; k++) {
+            var pt = decryptCover(cands[k])
+            if (pt) {
+                _byteStyle = idx
+                return pt
+            }
+        }
+    }
+    return ''
+}
+
+// 密文 → data URI；解不开返回 ''
+async function coverDataUri(url) {
+    if (!COVER_ON || !url) return ''
+    url = String(url).replace(/&amp;/g, '&')
+    if (url.indexOf('data:') === 0) return url
+    if (url.indexOf('http') !== 0) return ''
+    try {
+        return await fetchCover(url)
+    } catch (e) {
+        return ''
+    }
+}
+
+var _coverMemo = {}
+
+// 批量把卡片的 vod_pic 换成内联图；任何一张失败/超预算/超条数都保留原值
+async function fillCovers(cards, limit) {
+    if (!COVER_ON || !cards || !cards.length) return cards
+    var queue = []
+    for (var i = 0; i < cards.length; i++) {
+        if (cards[i] && /^https?:/.test(cards[i].vod_pic || '')) queue.push(cards[i])
+    }
+    if (limit && queue.length > limit) queue.length = limit
+    var at = 0
+    var used = 0
+    async function worker() {
+        while (at < queue.length) {
+            if (used > COVER_BUDGET) return
+            var card = queue[at++]
+            var raw = card.vod_pic
+            var uri = _coverMemo[raw]
+            if (!uri) {
+                uri = await coverDataUri(raw)
+                if (uri) _coverMemo[raw] = uri
+            }
+            if (uri && used + uri.length <= COVER_BUDGET) {
+                card.vod_pic = uri
+                used += uri.length
+            }
+        }
+    }
+    var runners = []
+    for (var k = 0; k < COVER_WORKERS; k++) runners.push(worker())
+    try {
+        await Promise.all(runners)
+    } catch (e) {}
+    return cards
+}
 function makeCard(id, title, pic, remark) {
     return {
         vod_id: String(id),
@@ -791,7 +1179,7 @@ async function getCards(ext) {
         if (statusOf(res) >= 400 || !html) {
             return JSON.stringify({ list: [], msg: 'HTTP ' + statusOf(res) + ' ｜ ' + headOf(res) })
         }
-        var cards = parseCards(html)
+        var cards = await fillCovers(parseCards(html))
         var pc = lastPage(html)
         if (!cards.length) {
             return JSON.stringify({ list: [], page: pg, pagecount: pg, msg: '该页没有内容' })
@@ -900,7 +1288,7 @@ async function search(ext) {
         var res = await hgGet(url)
         var html = bodyOf(res)
         if (statusOf(res) >= 400 || !html) return JSON.stringify({ list: [], msg: 'HTTP ' + statusOf(res) })
-        var cards = parseCards(html)
+        var cards = await fillCovers(parseCards(html), 14)
         return JSON.stringify({ list: cards, page: 1, pagecount: 1 })
     } catch (e) {
         return JSON.stringify({ list: [], msg: String(e).substring(0, 100) })
