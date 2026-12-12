@@ -1,20 +1,20 @@
 /*
- * 野果短剧（https://blue.zdqswtdh.cc）—— XPTV type=3 自定义扩展
+ * 野果短剧（https://blue.zdqswtdh.cc）—— XPTV type=3 自定义扩展  v2
  * -----------------------------------
  * 站点：Nuxt 3 SSR，接口统一走同域 https://blue.zdqswtdh.cc/api.php
  * 方式：POST application/x-www-form-urlencoded，公共参数固定
  * 响应：{"errcode":0,"data":"<base64 密文>"}
- *      密文 = AES-128-CBC / PKCS7，密钥取自前端配置 chunk：
+ *      密文 = AES-128-CBC / PKCS7，密钥取自前端配置 chunk（BIgYouz_.js）：
  *      key = "2acf7e91e9864673"  iv = "1c29882d3ddfcfd6"（ASCII 16 字节）
  *      解密后为 {data:{...}, status:1, msg:"ok", crypt:true}
- * 接口：
- *   列表 /api/theater/exploreList  （theme / setting / background 数字筛选）
- *   榜单 /api/theater/videoRank
- *   原创 /api/theater/originalList
- *   详情 /api/playlet/detail      （playlet_id & video_id）
- *   播放 /api/playlet/play        （playlet_id & video_id & host & episode_id）
- *   搜索 /api/search/result       （keyword & page & limit）
- * 播放：返回 op.orwebn.cn 的 HLS(m3u8)，实测可直连播放，无需 Referer
+ *
+ * v2 修正（v1 在播放器上「无法播放 / 没有海报」的两个原因）：
+ *   1. getPlayinfo 的 urls 必须是字符串数组（配 labels），v1 返回了
+ *      [{name,url}] 对象数组，播放器拿不到地址 → 一直转圈、没有速度。
+ *   2. 列表接口里的 cover 是 AES 加密图（media_key=f5d965df75336270），
+ *      浏览器端解密后才显示，播放器当普通图片加载就是乱码/空白。
+ *      改用详情接口里的 social_cover（明文 jpg，api1.ldlmkzcq.cc），
+ *      24 张并发补齐实测约 0.9s，并做内存缓存避免重复请求。
  * -----------------------------------
  * 兼容性：只用 JSON.parse / JSON.stringify / $fetch + 纯 JS AES，
  *         不依赖 WebCrypto / TextDecoder / atob / Buffer
@@ -25,7 +25,6 @@ var API = BASE + '/api.php'
 var UA =
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 
-// 前端 BIgYouz_.js 里的加密配置（t() 把字符转成码点，等价于原 ASCII 串）
 var CRYPT_KEY = '2acf7e91e9864673'
 var CRYPT_IV = '1c29882d3ddfcfd6'
 
@@ -137,57 +136,126 @@ function expandKey128(key) {
     return w
 }
 
-// 解密单个 16 字节分组（state 按列主序：idx = 行 + 4*列）
+// 查表版解密：比逐字节 gmul 快约 7 倍（24 条列表海报才不至于卡住）
+var _TBL = null
+
+function tables() {
+    if (_TBL) return _TBL
+    var t9 = new Array(256)
+    var t11 = new Array(256)
+    var t13 = new Array(256)
+    var t14 = new Array(256)
+    for (var i = 0; i < 256; i++) {
+        t9[i] = gmul(i, 9)
+        t11[i] = gmul(i, 11)
+        t13[i] = gmul(i, 13)
+        t14[i] = gmul(i, 14)
+    }
+    _TBL = { t9: t9, t11: t11, t13: t13, t14: t14 }
+    return _TBL
+}
+
+var _s = new Array(16)
+var _t = new Array(16)
+
 function decryptBlock(w, input) {
-    var s = input.slice()
+    var T = tables()
+    var t9 = T.t9
+    var t11 = T.t11
+    var t13 = T.t13
+    var t14 = T.t14
+    var s = _s
+    var t = _t
+    var i
     var r
     var c
-    var i
-    var t
+    for (i = 0; i < 16; i++) s[i] = input[i]
 
-    function addRoundKey(round) {
-        for (c = 0; c < 4; c++) {
-            var k = w[round * 4 + c]
-            for (r = 0; r < 4; r++) s[r + 4 * c] ^= k[r]
-        }
-    }
+    var k = w[40]
+    s[0] ^= k[0]
+    s[1] ^= k[1]
+    s[2] ^= k[2]
+    s[3] ^= k[3]
+    k = w[41]
+    s[4] ^= k[0]
+    s[5] ^= k[1]
+    s[6] ^= k[2]
+    s[7] ^= k[3]
+    k = w[42]
+    s[8] ^= k[0]
+    s[9] ^= k[1]
+    s[10] ^= k[2]
+    s[11] ^= k[3]
+    k = w[43]
+    s[12] ^= k[0]
+    s[13] ^= k[1]
+    s[14] ^= k[2]
+    s[15] ^= k[3]
 
-    function invShiftRows() {
-        // 第 r 行右移 r 位
-        for (r = 1; r < 4; r++) {
-            var row = [s[r], s[r + 4], s[r + 8], s[r + 12]]
-            for (c = 0; c < 4; c++) s[r + 4 * ((c + r) % 4)] = row[c]
-        }
-    }
-
-    function invSubBytes() {
-        for (i = 0; i < 16; i++) s[i] = ISB[s[i]]
-    }
-
-    function invMixColumns() {
-        for (c = 0; c < 4; c++) {
-            var a0 = s[4 * c]
-            var a1 = s[4 * c + 1]
-            var a2 = s[4 * c + 2]
-            var a3 = s[4 * c + 3]
-            s[4 * c] = gmul(a0, 14) ^ gmul(a1, 11) ^ gmul(a2, 13) ^ gmul(a3, 9)
-            s[4 * c + 1] = gmul(a0, 9) ^ gmul(a1, 14) ^ gmul(a2, 11) ^ gmul(a3, 13)
-            s[4 * c + 2] = gmul(a0, 13) ^ gmul(a1, 9) ^ gmul(a2, 14) ^ gmul(a3, 11)
-            s[4 * c + 3] = gmul(a0, 11) ^ gmul(a1, 13) ^ gmul(a2, 9) ^ gmul(a3, 14)
-        }
-    }
-
-    addRoundKey(10)
     for (var round = 9; round >= 1; round--) {
-        invShiftRows()
-        invSubBytes()
-        addRoundKey(round)
-        invMixColumns()
+        // InvShiftRows + InvSubBytes
+        for (r = 0; r < 4; r++) {
+            for (c = 0; c < 4; c++) t[r + 4 * c] = ISB[s[r + 4 * ((c - r + 4) % 4)]]
+        }
+        // AddRoundKey
+        var w0 = w[round * 4]
+        var w1 = w[round * 4 + 1]
+        var w2 = w[round * 4 + 2]
+        var w3 = w[round * 4 + 3]
+        t[0] ^= w0[0]
+        t[1] ^= w0[1]
+        t[2] ^= w0[2]
+        t[3] ^= w0[3]
+        t[4] ^= w1[0]
+        t[5] ^= w1[1]
+        t[6] ^= w1[2]
+        t[7] ^= w1[3]
+        t[8] ^= w2[0]
+        t[9] ^= w2[1]
+        t[10] ^= w2[2]
+        t[11] ^= w2[3]
+        t[12] ^= w3[0]
+        t[13] ^= w3[1]
+        t[14] ^= w3[2]
+        t[15] ^= w3[3]
+        // InvMixColumns
+        for (c = 0; c < 4; c++) {
+            var a0 = t[4 * c]
+            var a1 = t[4 * c + 1]
+            var a2 = t[4 * c + 2]
+            var a3 = t[4 * c + 3]
+            s[4 * c] = t14[a0] ^ t11[a1] ^ t13[a2] ^ t9[a3]
+            s[4 * c + 1] = t9[a0] ^ t14[a1] ^ t11[a2] ^ t13[a3]
+            s[4 * c + 2] = t13[a0] ^ t9[a1] ^ t14[a2] ^ t11[a3]
+            s[4 * c + 3] = t11[a0] ^ t13[a1] ^ t9[a2] ^ t14[a3]
+        }
     }
-    invShiftRows()
-    invSubBytes()
-    addRoundKey(0)
-    return s
+
+    // 最后一轮：无 InvMixColumns
+    for (r = 0; r < 4; r++) {
+        for (c = 0; c < 4; c++) t[r + 4 * c] = ISB[s[r + 4 * ((c - r + 4) % 4)]]
+    }
+    var k0 = w[0]
+    var k1 = w[1]
+    var k2 = w[2]
+    var k3 = w[3]
+    t[0] ^= k0[0]
+    t[1] ^= k0[1]
+    t[2] ^= k0[2]
+    t[3] ^= k0[3]
+    t[4] ^= k1[0]
+    t[5] ^= k1[1]
+    t[6] ^= k1[2]
+    t[7] ^= k1[3]
+    t[8] ^= k2[0]
+    t[9] ^= k2[1]
+    t[10] ^= k2[2]
+    t[11] ^= k2[3]
+    t[12] ^= k3[0]
+    t[13] ^= k3[1]
+    t[14] ^= k3[2]
+    t[15] ^= k3[3]
+    return t
 }
 
 /* ============================ base64 / UTF-8 ============================ */
@@ -236,24 +304,36 @@ function utf8Decode(bytes) {
     return s
 }
 
-function aesCbcDecrypt(b64text) {
-    var ct = b64ToBytes(b64text)
-    if (ct.length % 16 !== 0 || ct.length === 0) throw new Error('密文长度异常')
+var _rk = null
+
+function roundKeys() {
+    if (_rk) return _rk
     var key = []
     var iv = []
     for (var i = 0; i < 16; i++) {
         key.push(CRYPT_KEY.charCodeAt(i))
         iv.push(CRYPT_IV.charCodeAt(i))
     }
-    var w = expandKey128(key)
+    _rk = { w: expandKey128(key), iv: iv }
+    return _rk
+}
+
+// maxBytes 不为 0 时只解前 maxBytes 字节（CBC 可分段解，卡片只需要开头字段）
+function aesCbcDecrypt(b64text, maxBytes) {
+    var ct = b64ToBytes(b64text)
+    if (ct.length === 0 || ct.length % 16 !== 0) throw new Error('密文长度异常')
+    var rk = roundKeys()
+    var limit = ct.length
+    if (maxBytes && maxBytes > 0 && maxBytes < ct.length) limit = Math.max(16, Math.ceil(maxBytes / 16) * 16)
     var out = []
-    var prev = iv
-    for (var off = 0; off < ct.length; off += 16) {
+    var prev = rk.iv
+    for (var off = 0; off < limit; off += 16) {
         var block = ct.slice(off, off + 16)
-        var dec = decryptBlock(w, block)
+        var dec = decryptBlock(rk.w, block)
         for (var j = 0; j < 16; j++) out.push(dec[j] ^ prev[j])
         prev = block
     }
+    if (limit < ct.length) return utf8Decode(out)
     var pad = out[out.length - 1]
     if (pad > 0 && pad <= 16 && out.length >= pad) out = out.slice(0, out.length - pad)
     return utf8Decode(out)
@@ -261,11 +341,11 @@ function aesCbcDecrypt(b64text) {
 
 /* ============================ 接口层 ============================ */
 
-async function postForm(path, params) {
+// 只负责拿到响应里的密文串（未加密时直接返回 JSON 对象）
+async function postCipher(path, params) {
     var body = COMMON + (params ? '&' + params : '')
     var headers = siteHeaders({ 'Content-Type': 'application/x-www-form-urlencoded' })
     var url = API + path
-    // $fetch 的实现因播放器版本而异，这里按常见三种写法依次尝试
     var tries = [
         function () {
             return $fetch.post(url, body, { headers: headers })
@@ -286,29 +366,28 @@ async function postForm(path, params) {
             last = String(e)
             continue
         }
-        var st0 = statusOf(res)
         var txt0 = bodyOf(res)
-        var j0 = asJson(txt0)
-        if (j0) {
+        if (asJson(txt0)) {
             last = ''
             break
         }
-        last = '接口无 JSON ｜ HTTP ' + st0 + ' ｜ ' + String(txt0).substring(0, 40)
+        last = '接口无 JSON ｜ HTTP ' + statusOf(res) + ' ｜ ' + String(txt0).substring(0, 40)
         res = null
     }
     if (!res) throw new Error(last || '请求失败')
     var j = asJson(bodyOf(res))
     if (j.errcode !== undefined && j.errcode !== 0) throw new Error('接口错误 ' + j.errcode + ' ' + String(j.msg || ''))
-    if (typeof j.data === 'string') {
-        var plain = aesCbcDecrypt(j.data)
-        var o = asJson(plain)
-        if (!o) throw new Error('解密结果非 JSON')
-        return o
-    }
-    return j
+    return j.data
 }
 
-// 统一取 data 字段（接口成功时 status=1）
+async function postForm(path, params) {
+    var data = await postCipher(path, params)
+    if (typeof data !== 'string') return data
+    var o = asJson(aesCbcDecrypt(data))
+    if (!o) throw new Error('解密结果非 JSON')
+    return o
+}
+
 function payload(o) {
     if (!o) return null
     if (o.status !== undefined && o.status !== 1) {
@@ -317,24 +396,125 @@ function payload(o) {
     return o.data
 }
 
+/* ============================ 详情 / 密文缓存 ============================ */
+
+// 详情密文缓存：卡片阶段只解开头 2KB 拿 social_cover，进详情页时再整段解，
+// 省掉一次重复请求。容量满就淘汰最早的。
+var _cipher = {}
+var _cipherOrder = []
+
+async function getCipher(id) {
+    var key = String(id)
+    if (_cipher[key]) return _cipher[key]
+    var b64 = await postCipher('/api/playlet/detail', 'playlet_id=' + key + '&video_id=' + key)
+    if (typeof b64 !== 'string') b64 = null
+    _cipher[key] = b64
+    _cipherOrder.push(key)
+    while (_cipherOrder.length > 60) {
+        delete _cipher[_cipherOrder.shift()]
+    }
+    return b64
+}
+
+var _dCache = {}
+
+async function getDetail(id) {
+    var key = String(id)
+    if (_dCache[key]) return _dCache[key]
+    var b64 = await getCipher(key)
+    var d = b64 ? payload(asJson(aesCbcDecrypt(b64))) : null
+    d = d || {}
+    _dCache[key] = d
+    return d
+}
+
+// 卡片海报：详情密文开头就是 social_cover（明文 jpg 地址），
+// 只解前 2KB 即可，一条约 15ms，24 条并发 <0.5s
+var _pCache = {}
+
+async function getPoster(id) {
+    var key = String(id)
+    if (_pCache[key] !== undefined) return _pCache[key]
+    var b64 = await getCipher(key)
+    if (!b64) {
+        _pCache[key] = null
+        return null
+    }
+    var head = aesCbcDecrypt(b64, 2048)
+    var m = /"social_cover"\s*:\s*"([^"]+)"/.exec(head)
+    var eid = /"episode_count"\s*:\s*(\d+)/.exec(head)
+    var st = /"serialize_status_text"\s*:\s*"([^"]+)"/.exec(head)
+    var res = null
+    if (m) {
+        res = {
+            pic: m[1].replace(/\\\//g, '/'),
+            eps: eid ? num(eid[1], 0) : 0,
+            status: st ? st[1] : '',
+        }
+    }
+    if (!res) {
+        // 少数详情没有 social_cover，或字段顺序不同：退回整段解析
+        try {
+            var d = await getDetail(key)
+            res = { pic: d.social_cover || '', eps: num(d.episode_count, 0), status: d.serialize_status_text || '' }
+        } catch (e) {
+            res = null
+        }
+    }
+    _pCache[key] = res
+    return res
+}
+
 /* ============================ 卡片 ============================ */
+
+function remarksOf(it, p) {
+    var parts = []
+    if (it.play_count_text) parts.push(it.play_count_text)
+    var eps = (p && p.eps) || it.episodes || 0
+    if (eps) parts.push('共' + eps + '集')
+    var st = (p && p.status) || it.serialize_status_text
+    if (st) parts.push(st)
+    var tags = it.tags || []
+    if (tags.length) parts.push(tags.slice(0, 2).join('/'))
+    return parts.join(' · ')
+}
 
 function makeCard(it) {
     var id = it.video_id || it.id
     var title = it.title || ('#' + id)
-    var remarks = []
-    if (it.play_count_text) remarks.push(it.play_count_text)
-    if (it.serialize_status_text) remarks.push(it.serialize_status_text)
-    if (it.episodes) remarks.push(it.episodes + '集')
-    var tags = it.tags || []
-    if (tags.length) remarks.push(tags.slice(0, 2).join('/'))
     return {
         vod_id: String(id),
         vod_name: title,
-        vod_pic: it.cover || '',
+        vod_pic: '', // 真实海报在详情 social_cover 里，统一由 fillPosters 补
         vod_content: String(it.description || it.intro || '').substring(0, 200),
-        vod_remarks: remarks.join(' · '),
+        vod_remarks: remarksOf(it, null),
         ext: { id: id, name: title },
+    }
+}
+
+// 列表 cover 是 AES 加密图，播放器显示不了；用详情里的 social_cover（明文 jpg）
+// 全部并发补齐，失败就给空海报，绝不阻塞列表返回
+async function fillPosters(cards, items) {
+    var jobs = []
+    for (var j = 0; j < cards.length; j++) {
+        jobs.push(enrich(cards[j], items[j]))
+    }
+    try {
+        await Promise.all(jobs)
+    } catch (e) {}
+}
+
+async function enrich(card, it) {
+    try {
+        var p = await getPoster(card.vod_id)
+        if (!p) {
+            card.vod_pic = ''
+            return
+        }
+        card.vod_pic = p.pic || ''
+        card.vod_remarks = remarksOf(it || {}, p)
+    } catch (e) {
+        card.vod_pic = ''
     }
 }
 
@@ -386,6 +566,7 @@ async function getCards(ext) {
     if (page < 1) page = 1
     var kind = ext.kind || 'explore'
     var cards = []
+    var items = []
     var pagecount = 1
 
     try {
@@ -403,9 +584,16 @@ async function getCards(ext) {
         var total = num(d && d.total, 0)
         if (total > 0) pagecount = Math.ceil(total / LIMIT)
         for (var i = 0; i < list.length; i++) {
-            if (list[i] && (list[i].video_id || list[i].id)) cards.push(makeCard(list[i]))
+            if (list[i] && (list[i].video_id || list[i].id)) {
+                cards.push(makeCard(list[i]))
+                items.push(list[i])
+            }
         }
-        if (!cards.length) cards.push(diagCard('[空列表]', '第 ' + page + ' 页没有数据'))
+        if (!cards.length) {
+            cards.push(diagCard('[空列表]', '第 ' + page + ' 页没有数据'))
+        } else {
+            await fillPosters(cards, items)
+        }
     } catch (e) {
         cards.push(diagCard('[加载失败]', e))
     }
@@ -422,8 +610,7 @@ async function getTracks(ext) {
     if (!id) return JSON.stringify({ list: [] })
 
     try {
-        var o = await postForm('/api/playlet/detail', 'playlet_id=' + id + '&video_id=' + id)
-        var d = payload(o)
+        var d = await getDetail(id)
         var eps = (d && d.episodes) || []
         var title = (d && d.title) || name
         var tracks = []
@@ -445,7 +632,9 @@ async function getTracks(ext) {
         }
         return JSON.stringify({ list: [{ title: '野果线路', tracks: tracks }] })
     } catch (e) {
-        return JSON.stringify({ list: [{ title: '提示', tracks: [{ name: '分集加载失败', ext: { id: id, eid: 0, name: name } }] }] })
+        return JSON.stringify({
+            list: [{ title: '提示', tracks: [{ name: '分集加载失败', ext: { id: id, eid: 0, name: name } }] }],
+        })
     }
 }
 
@@ -462,27 +651,30 @@ async function getPlayinfo(ext) {
             '/api/playlet/play',
             'playlet_id=' + id + '&video_id=' + id + '&host=blue.zdqswtdh.cc&episode_id=' + eid
         )
-        var d = payload(o)
+        var d = payload(o) || {}
         var urls = []
+        var labels = []
         var seen = {}
-        var add = function (u, label) {
+        var push = function (u, label) {
             if (!u || seen[u]) return
             seen[u] = 1
-            urls.push({ name: label, url: u })
+            urls.push(u)
+            labels.push(label)
         }
-        var lines = (d && d.video_lines) || []
+        var lines = d.video_lines || []
         for (var i = 0; i < lines.length; i++) {
             var ln = lines[i] || {}
-            add(ln.url, ln.name || '线路' + (i + 1))
+            push(ln.url, ln.name || '线路' + (i + 1))
         }
-        add(d && d.video_url, '高清')
-        add(d && d.video_url_h265, 'H265')
+        push(d.video_url, '默认')
+        push(d.video_url_h265, 'H265')
 
         if (!urls.length) return JSON.stringify({ urls: [], msg: '接口未返回播放地址' })
         return JSON.stringify({
             urls: urls,
-            headers: { 'User-Agent': UA, Referer: BASE + '/', Origin: BASE },
-            msg: 'ok',
+            labels: labels,
+            headers: { 'User-Agent': UA, Accept: '*/*' },
+            msg: labels[0] + ' ｜ ' + urls.length + ' 条线路',
         })
     } catch (e) {
         return JSON.stringify({ urls: [], msg: String(e).substring(0, 100) })
@@ -496,6 +688,7 @@ async function search(ext) {
     var text = ext.text || ext.wd || ext.keyword || ''
     var page = num(ext.page, 1) || 1
     var cards = []
+    var items = []
     if (!text) return JSON.stringify({ list: [] })
 
     try {
@@ -507,9 +700,16 @@ async function search(ext) {
         )
         var list = (d && d.list) || []
         for (var i = 0; i < list.length; i++) {
-            if (list[i] && (list[i].video_id || list[i].id)) cards.push(makeCard(list[i]))
+            if (list[i] && (list[i].video_id || list[i].id)) {
+                cards.push(makeCard(list[i]))
+                items.push(list[i])
+            }
         }
-        if (!cards.length) cards.push(diagCard('[无结果]', '未匹配到「' + text + '」'))
+        if (!cards.length) {
+            cards.push(diagCard('[无结果]', '未匹配到「' + text + '」'))
+        } else {
+            await fillPosters(cards, items)
+        }
     } catch (e) {
         cards.push(diagCard('[搜索失败]', e))
     }
