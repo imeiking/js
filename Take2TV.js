@@ -15,6 +15,7 @@ var PAGE_SIZE = 24
 var TIMEOUT = 12000
 
 /* 进程内缓存，避免重复请求（XPTV 反复调度 getTracks/getPlayinfo 时省事） */
+var LIST_CACHE = {}
 var INFO_CACHE = {}
 var META_CACHE = {}
 var LAST_ERR = ''
@@ -184,8 +185,9 @@ async function htmlGet(path) {
         Cookie: 'hv=1; hv2=1',
     }
     var html = await fetchAny(url, headers)
-    if (isBlocked(html)) {
-        await sleep(700)
+    for (var i = 0; i < 2; i++) {
+        if (!isBlocked(html) && html.length > 800) break
+        await sleep(800 + i * 900)
         var sep = url.indexOf('?') >= 0 ? '&' : '?'
         html = await fetchAny(url + sep + '_r=' + Date.now(), headers)
     }
@@ -194,7 +196,13 @@ async function htmlGet(path) {
 
 function isBlocked(html) {
     if (!html) return true
-    return html.indexOf('Quick check') >= 0 || html.indexOf('Just a moment') >= 0 || html.indexOf('__hvchk') >= 0
+    if (html.length < 800) return true
+    return (
+        html.indexOf('Quick check') >= 0 ||
+        html.indexOf('Just a moment') >= 0 ||
+        html.indexOf('__hvchk') >= 0 ||
+        /^Forbidden/i.test(html.trim())
+    )
 }
 
 /* ============================ 列表解析 ============================ */
@@ -327,6 +335,11 @@ async function getCards(ext) {
     var path = String(ext.path || '/trending')
     if (path.charAt(0) !== '/') path = '/' + path
 
+    var ck = path + '|' + page
+    if (LIST_CACHE[ck] && Date.now() - LIST_CACHE[ck].t < 300000) {
+        return JSON.stringify({ list: LIST_CACHE[ck].list })
+    }
+
     var url = path + qs({ page: page > 1 ? page : '' })
     var html = ''
     try {
@@ -336,7 +349,10 @@ async function getCards(ext) {
     }
 
     var list = parseCards(html)
-    if (list.length) return JSON.stringify({ list: list })
+    if (list.length) {
+        LIST_CACHE[ck] = { t: Date.now(), list: list }
+        return JSON.stringify({ list: list })
+    }
 
     if (isBlocked(html)) {
         try {
