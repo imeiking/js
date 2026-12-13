@@ -1,5 +1,5 @@
 /* ==========================================================================
- * AnimoTVSlash 播放源 · XPTV type=3 扩展  (v3)
+ * AnimoTVSlash 播放源 · XPTV type=3 扩展  (v5)
  * --------------------------------------------------------------------------
  * 站点：https://animotvslash.org   （WordPress SSR，明文 HTML）
  * 列表：/anime/（48/页，/anime/page/N/）
@@ -25,7 +25,10 @@ var UAS = [
     'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1',
 ]
 var TIMEOUT = 12000
+var TIMEOUT_SITE = 4500
 var TIMEOUT_API = 6500
+/* p2p 镜像壳常年失效，只给它一次短机会，别拖慢主链路 */
+var TIMEOUT_P2P = 2500
 var TIMEOUT_MP4 = 5000
 
 var lastMeta = { url: '', status: 0, bytes: 0, err: '' }
@@ -94,14 +97,16 @@ function norm(r) {
     if (r == null) return ''
     if (typeof r === 'string') return r
     if (typeof r === 'object') {
-        var keys = ['body', 'data', 'content', 'text', 'result', 'html']
+        var keys = ['data', 'body', 'content', 'text', 'result', 'html']
         for (var i = 0; i < keys.length; i++) {
             var v = r[keys[i]]
             if (typeof v === 'string' && v) return v
-        }
-        for (var j = 0; j < keys.length; j++) {
-            var o = r[keys[j]]
-            if (o && typeof o === 'object' && typeof o.body === 'string') return o.body
+            /* XPTV 的 $fetch 可能已经把 JSON 解析好，这里再序列化回字符串 */
+            if (v && typeof v === 'object') {
+                try {
+                    return JSON.stringify(v)
+                } catch (e0) {}
+            }
         }
         try {
             return JSON.stringify(r)
@@ -132,7 +137,13 @@ async function tryOnce(url, h, tmo) {
                 }
                 out.text = norm(r)
                 out.ok = !!out.text
-                if (!out.ok) out.why = '空响应'
+                if (!out.ok) {
+                    out.why = '空响应'
+                    return out
+                }
+                /* 拿到的是 4xx/5xx 且不是可用页面时，标记失败让上层换 UA 重试 */
+                if (out.status >= 400) out.ok = false
+                if (!out.ok) out.why = 'HTTP ' + out.status
                 return out
             }
         }
@@ -145,11 +156,13 @@ async function tryOnce(url, h, tmo) {
             var ctl = null
             if (typeof AbortController === 'function') {
                 ctl = new AbortController()
-                setTimeout(function () {
-                    try {
-                        ctl.abort()
-                    } catch (e) {}
-                }, TO)
+                if (typeof setTimeout === 'function') {
+                    setTimeout(function () {
+                        try {
+                            ctl.abort()
+                        } catch (e) {}
+                    }, TO)
+                }
             }
             var r2 = await fetch(url, { method: 'GET', headers: h, signal: ctl ? ctl.signal : undefined })
             if (r2 && typeof r2.status === 'number') out.status = r2.status
@@ -236,13 +249,15 @@ function playHeaders() {
 
 async function htmlGet(path) {
     var url = path.indexOf('http') === 0 ? path : SITE + path
-    var html = await fetchAny(url, siteHeaders())
-    if (isBlocked(html)) {
-        await sleep(600)
-        var sep = url.indexOf('?') >= 0 ? '&' : '?'
-        html = await fetchAny(url + sep + '_r=' + Date.now(), siteHeaders())
+    /* 三次尝试：首次正常，后两次带时间戳绕缓存；网络抖动/被拦时快速失败并给出原因 */
+    for (var i = 0; i < 3; i++) {
+        var u = url
+        if (i > 0) u = url + (url.indexOf('?') >= 0 ? '&' : '?') + '_r=' + Date.now() + i
+        var html = await fetchAny(u, siteHeaders(), TIMEOUT_SITE, i === 0 ? 2 : 1)
+        if (!isBlocked(html)) return html
+        if (i < 2) await sleep(250 + i * 400)
     }
-    return html
+    return ''
 }
 
 function isBlocked(html) {
@@ -290,6 +305,39 @@ function parseCards(html) {
             vod_area: '',
             vod_content: '',
             ext: { id: slug, name: title, pic: pic, kind: kind, eps: epx },
+        })
+    }
+    if (!out.length) return parseCardsLoose(html)
+    return out
+}
+
+/* 结构兜底：任何指向 /anime/{slug}/ 的链接 + 可选 poster/title */
+function parseCardsLoose(html) {
+    var out = []
+    var seen = {}
+    var re = /<a[^>]+href="(?:https?:\/\/animotvslash\.org)?\/anime\/([a-z0-9._%\-]+)\/"[^>]*>/gi
+    var m
+    while ((m = re.exec(html))) {
+        var slug = m[1]
+        if (!slug || slug === 'anime' || seen[slug]) continue
+        seen[slug] = 1
+        var tail = html.substring(m.index, m.index + 1200)
+        var title = ''
+        var tt = /title="([^"]*)"/.exec(m[0]) || /<h[23][^>]*>([\s\S]{0,120}?)<\/h[23]>/.exec(tail) || /alt="([^"]*)"/.exec(tail)
+        title = stripTags(tt ? tt[1] : slug)
+        var pic = (/<img[^>]+src="([^"]+)"/.exec(tail) || [])[1] || ''
+        pic = unEsc(pic).replace(/[?#].*$/, '')
+        if (pic.indexOf('//') === 0) pic = 'https:' + pic
+        if (pic) pic += '?w=400&quality=78'
+        out.push({
+            vod_id: slug,
+            vod_name: title || slug,
+            vod_pic: pic,
+            vod_remarks: '动画',
+            vod_year: '',
+            vod_area: '',
+            vod_content: '',
+            ext: { id: slug, name: title || slug, pic: pic, kind: '', eps: '' },
         })
     }
     return out
@@ -489,6 +537,7 @@ function xGetconfig() {
     for (var i = 0; i < TABS.length; i++) tabs.push({ name: TABS[i].name, ext: { path: TABS[i].path, page: 1 } })
     return JSON.stringify({
         ver: 1,
+        name: 'AnimoTVSlash',
         title: 'AnimoTVSlash',
         site: SITE,
         tabs: tabs,
@@ -506,17 +555,31 @@ async function xGetcards(ext) {
     if (path.charAt(path.length - 1) !== '/') path += '/'
 
     var ck = path + '|' + page
-    if (LIST_CACHE[ck] && Date.now() - LIST_CACHE[ck].t < 300000) {
-        return JSON.stringify({ list: LIST_CACHE[ck].list, page: page })
+    var cached = LIST_CACHE[ck]
+    if (cached && Date.now() - cached.t < 300000) {
+        return JSON.stringify({ list: cached.list, page: page })
     }
 
     var url = page > 1 ? path + 'page/' + page + '/' : path
     var html = await htmlGet(url)
     var list = parseCards(html)
 
+    /* 第 1 页拿不到时再走一次显式 page/1/ 与镜像 www，尽量自愈 */
+    if (!list.length && page === 1) {
+        var alt = await htmlGet('https://www.animotvslash.org' + path)
+        list = parseCards(alt)
+        if (!list.length) {
+            var alt2 = await htmlGet(path + 'page/1/')
+            list = parseCards(alt2)
+        }
+    }
+
     if (!list.length) {
-        /* 第 1 页空 → 报原因；后续页空 → 正常结束，避免无限下拉 */
-        return JSON.stringify({ list: [], page: page, empty: 1, why: diagWhy() })
+        /* 后续页空 → 正常结束，避免无限下拉 */
+        if (page > 1) return JSON.stringify({ list: [], page: page, empty: 1 })
+        /* 第 1 页：有旧缓存就先给旧数据（自愈），否则出诊断卡，绝不留白屏 */
+        if (cached) return JSON.stringify({ list: cached.list, page: page, stale: 1 })
+        return JSON.stringify({ list: [], page: page, why: diagWhy() || '站点未返回卡片' })
     }
 
     LIST_CACHE[ck] = { t: Date.now(), list: list }
@@ -534,6 +597,7 @@ async function xGettracks(ext) {
     if (hit && Date.now() - hit.t < 1800000) return JSON.stringify(hit.data)
 
     var html = await htmlGet('/anime/' + slug + '/')
+    if (!html && hit) return JSON.stringify(hit.data)
     var eps = parseEps(html, slug)
 
     var data
@@ -657,7 +721,7 @@ async function p2pSources(p2p) {
             Referer: host + '/',
             'X-Forwarded-Host': host.replace(/^https?:\/\//, ''),
         },
-        TIMEOUT_API,
+        TIMEOUT_P2P,
         1
     )
     var j = asJson(raw)
@@ -717,6 +781,155 @@ async function seriesAid(slug) {
     return aid
 }
 
+/* ---- 系列标题 → AniList id（站点 anilistId 就是 AniList 媒体 id，实测 One Piece=21、JJK=113415）---- */
+function pageTitle(html) {
+    if (!html) return ''
+    var m = /property="og:title"\s+content="([^"]+)"/.exec(html) || /<title>([^<]+)<\/title>/.exec(html)
+    var t = m ? unEsc(m[1]) : ''
+    t = t.replace(/\s*[|\-\u2013\u2014]\s*AnimoTVSlash.*$/i, '')
+    t = t.replace(/\s*\b(Episode|EP)\s*\d+.*$/i, '')
+    t = t.replace(/\s*\((Sub|Dub|TV|Movie|OVA|ONA)\)\s*$/i, '')
+    return t.trim()
+}
+
+function normTitle(s) {
+    return String(s || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, ' ')
+        .replace(/^\s+|\s+$/g, '')
+}
+
+/* 通用 POST（XPTV 的 $fetch.post 签名有差异，逐一尝试；最后退回全局 fetch） */
+async function postJson(url, bodyStr) {
+    var h = { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': UA }
+    try {
+        if (typeof $fetch !== 'undefined' && $fetch && typeof $fetch.post === 'function') {
+            var r = await $fetch.post(url, bodyStr, { headers: h })
+            var t = norm(r)
+            if (t) return t
+        }
+    } catch (e1) {}
+    try {
+        if (typeof $fetch !== 'undefined' && $fetch && typeof $fetch.post === 'function') {
+            var r2 = await $fetch.post(url, JSON.parse(bodyStr), { headers: h })
+            var t2 = norm(r2)
+            if (t2) return t2
+        }
+    } catch (e2) {}
+    try {
+        if (typeof $fetch === 'function') {
+            var r3 = await $fetch(url, { method: 'POST', headers: h, body: bodyStr })
+            var t3 = norm(r3)
+            if (t3) return t3
+        }
+    } catch (e3) {}
+    try {
+        if (typeof fetch === 'function') {
+            var r4 = await fetch(url, { method: 'POST', headers: h, body: bodyStr })
+            return await r4.text()
+        }
+    } catch (e4) {}
+    return ''
+}
+
+async function graphqlAid(title) {
+    title = String(title || '').trim()
+    if (title.length < 2) return ''
+    var q = 'query($s:String){Page(perPage:8){media(search:$s,type:ANIME){id title{romaji english}}}}'
+    var body = JSON.stringify({ query: q, variables: { s: title } })
+    var j = asJson(await postJson('https://graphql.anilist.co', body))
+    var media = j && j.data && j.data.Page && j.data.Page.media
+
+    var aid = ''
+    if (media && media.length) {
+        var nt = normTitle(title)
+        var bestScore = 0
+        var bestLen = 999
+        for (var i = 0; i < media.length; i++) {
+            var it = media[i] || {}
+            var names = [it.title && it.title.romaji, it.title && it.title.english]
+            for (var k = 0; k < names.length; k++) {
+                var nn = normTitle(names[k])
+                if (!nn) continue
+                var sc = 0
+                if (nn === nt) sc = 3
+                else if (nt.length >= 6 && (nn.indexOf(nt) >= 0 || nt.indexOf(nn) >= 0)) sc = 2
+                if (sc > bestScore || (sc === bestScore && sc > 0 && nn.length < bestLen)) {
+                    bestScore = sc
+                    bestLen = nn.length
+                    aid = it.id ? String(it.id) : ''
+                }
+            }
+        }
+        if (bestScore < 2) aid = ''
+    }
+    return aid
+}
+
+/* Kitsu 是纯 GET：$fetch 只给 get 时也能用；mappings 里带 anilist 的媒体 id */
+async function kitsuAid(title) {
+    title = String(title || '').trim()
+    if (title.length < 2) return ''
+    var hd = { Accept: 'application/vnd.api+json', 'User-Agent': UA }
+    var raw = await fetchAny(
+        'https://kitsu.io/api/edge/anime?filter[text]=' + enc(title) + '&page[limit]=5',
+        hd,
+        TIMEOUT_API,
+        1
+    )
+    var j = asJson(raw)
+    var arr = (j && j.data) || []
+    if (!arr.length) return ''
+
+    var nt = normTitle(title)
+    var best = ''
+    var bestScore = 0
+    var bestLen = 999
+    for (var i = 0; i < arr.length; i++) {
+        var at = (arr[i] && arr[i].attributes) || {}
+        var names = [at.canonicalTitle, at.titles && at.titles.en, at.titles && at.titles.en_jp]
+        for (var k = 0; k < names.length; k++) {
+            var nn = normTitle(names[k])
+            if (!nn) continue
+            var sc = 0
+            if (nn === nt) sc = 3
+            else if (nt.length >= 6 && (nn.indexOf(nt) >= 0 || nt.indexOf(nn) >= 0)) sc = 2
+            if (sc > bestScore || (sc === bestScore && sc > 0 && nn.length < bestLen)) {
+                bestScore = sc
+                bestLen = nn.length
+                best = arr[i].id ? String(arr[i].id) : ''
+            }
+        }
+    }
+    if (bestScore < 2 || !best) return ''
+
+    var raw2 = await fetchAny('https://kitsu.io/api/edge/anime/' + enc(best) + '/mappings', hd, TIMEOUT_API, 1)
+    var j2 = asJson(raw2)
+    var maps = (j2 && j2.data) || []
+    for (var m = 0; m < maps.length; m++) {
+        var a = (maps[m] && maps[m].attributes) || {}
+        if (String(a.externalSite || '').indexOf('anilist') !== 0) continue
+        var hit = String(a.externalId || '').match(/(\d+)/)
+        if (hit) return hit[1]
+    }
+    return ''
+}
+
+/* 标题 → anilistId：GraphQL 优先（准），失败退 Kitsu（纯 GET，兼容极简 $fetch） */
+async function anilistAid(title, key) {
+    title = String(title || '').trim()
+    if (title.length < 2) return ''
+    var ck = 'al:' + (key || title)
+    var hitC = AID_CACHE[ck]
+    if (hitC && Date.now() - hitC.t < 3600000) return hitC.aid
+
+    var aid = await graphqlAid(title)
+    if (!aid) aid = await kitsuAid(title)
+
+    AID_CACHE[ck] = { t: Date.now(), aid: aid }
+    return aid
+}
+
 function inList(list, url) {
     for (var i = 0; i < list.length; i++) if (list[i].url === url) return true
     return false
@@ -727,9 +940,11 @@ async function resolvePlay(id, series) {
     if (series && series !== id) paths.push('/anime/' + series + '/')
 
     var page = ''
+    var epPage = ''
     var emb = { spa: null, plyr: '', p2p: null, jw: '', pid: '' }
     for (var p = 0; p < paths.length; p++) {
         page = await htmlGet(paths[p])
+        if (p === 0 && page) epPage = page
         if (!page) continue
         emb = collectEmbeds(page)
         if (emb.spa || emb.plyr || emb.p2p || emb.jw || emb.pid) break
@@ -745,43 +960,42 @@ async function resolvePlay(id, series) {
 
     var items = []
 
-    /* 免鉴权直连优先：videa / p2p 镜像，播放器不带特殊头也能播 */
-    if (emb.plyr) {
+    /* 取源顺序：站内 SPA（权威、最快） → videa 直连 → 老播放器 → jw 壳 → p2p 镜像 → 标题反查 aid */
+    if (emb.spa) {
+        var got = await spaSources(emb.spa)
+        for (var i = 0; i < got.length; i++) items.push(got[i])
+    }
+    if (!items.length && emb.plyr) {
         var d1 = await plyrSources(emb.plyr)
         for (var a = 0; a < d1.length; a++) items.push(d1[a])
     }
-    if (emb.p2p) {
-        var d2 = await p2pSources(emb.p2p)
-        for (var b = 0; b < d2.length; b++) items.push(d2[b])
+    if (!items.length && emb.pid) {
+        var lg = await legacySources(emb.pid)
+        for (var l = 0; l < lg.length; l++) items.push(lg[l])
     }
     if (!items.length && emb.jw) {
         var d3 = await jwSources(emb.jw)
         for (var c = 0; c < d3.length; c++) items.push(d3[c])
     }
 
-    /* 站内 SPA → miku HLS */
-    if (emb.spa) {
-        var got = await spaSources(emb.spa)
-        for (var i = 0; i < got.length; i++) items.push(got[i])
-    }
-
-    /* 老播放器（ia.* 免特殊头） */
-    if (emb.pid) {
-        var lg = await legacySources(emb.pid)
-        for (var l = 0; l < lg.length; l++) items.push(lg[l])
-    }
-
-    /* 兜底：本集页面只给了镜像壳（p2pplay 常见已失效）时，用同系列其它集的 anilistId 取 miku */
+    /* 还没有源：本集页面多半只剩失效的 p2pplay 镜像壳，改用系列标题去 AniList 换 anilistId 直接取源 */
     if (!items.length) {
         var epNo = num((/-episode-(\d+)/.exec(id) || [])[1], 0)
-        if (series) {
-            var aidFb = await seriesAid(series)
-            if (aidFb && (!emb.spa || emb.spa.aid !== aidFb)) {
-                var fb = await fetchServerLang(aidFb, epNo || 1, 'miku', 'sub')
-                if (!fb) fb = await fetchServerLang(aidFb, epNo || 1, 'beep', 'sub')
-                if (fb) items.push(fb)
-            }
+        var aidFb = ''
+        if (!emb.spa) aidFb = await anilistAid(pageTitle(epPage || page), series || id)
+        if (!aidFb && series) aidFb = await seriesAid(series)
+        if (aidFb && (!emb.spa || emb.spa.aid !== aidFb)) {
+            var fb = await fetchServerLang(aidFb, epNo || 1, 'koto', 'sub')
+            if (!fb) fb = await fetchServerLang(aidFb, epNo || 1, 'miku', 'sub')
+            if (!fb) fb = await fetchServerLang(aidFb, epNo || 1, 'beep', 'sub')
+            if (fb) items.push(fb)
         }
+    }
+
+    /* 最后才碰 p2p 镜像壳（常年 404 / 超时，给它一次短机会） */
+    if (!items.length && emb.p2p) {
+        var d2 = await p2pSources(emb.p2p)
+        for (var b = 0; b < d2.length; b++) items.push(d2[b])
     }
 
     if (!items.length) {
@@ -825,7 +1039,16 @@ async function xGetplayinfo(ext) {
         return JSON.stringify({ urls: c.urls, labels: c.labels, headers: playHeaders(), msg: ext.name || '' })
     }
 
-    var r = await resolvePlay(id, String(ext.series || ''))
+    var r
+    try {
+        r = await resolvePlay(id, String(ext.series || ''))
+    } catch (e) {
+        if (hit) {
+            var old = hit.data
+            return JSON.stringify({ urls: old.urls, labels: old.labels, headers: playHeaders(), msg: ext.name || '' })
+        }
+        throw e
+    }
     PLAY_CACHE[id] = { t: Date.now(), data: r }
 
     return JSON.stringify({ urls: r.urls, labels: r.labels, headers: playHeaders(), msg: ext.name || '' })
@@ -846,6 +1069,47 @@ async function xSearch(ext) {
 
 /* ============================ 对外导出 ============================ */
 
+/* 硬超时：绝不让 XPTV 等到自己超时后留白屏 */
+function deadline(p, ms) {
+    if (typeof setTimeout !== 'function') {
+        return new Promise(function (res) {
+            p.then(
+                function (v) {
+                    res({ ok: true, value: v })
+                },
+                function (e) {
+                    res({ err: e })
+                }
+            )
+        })
+    }
+    return new Promise(function (res) {
+        var done = false
+        var t = setTimeout(function () {
+            if (!done) {
+                done = true
+                res({ timeout: true })
+            }
+        }, ms)
+        p.then(
+            function (v) {
+                if (!done) {
+                    done = true
+                    if (typeof clearTimeout === 'function') clearTimeout(t)
+                    res({ ok: true, value: v })
+                }
+            },
+            function (e) {
+                if (!done) {
+                    done = true
+                    if (typeof clearTimeout === 'function') clearTimeout(t)
+                    res({ err: e })
+                }
+            }
+        )
+    })
+}
+
 function errMsg(e) {
     var m = String(e && e.message ? e.message : e)
     return cut(m || '未知错误', 90)
@@ -857,6 +1121,7 @@ function getConfig() {
     } catch (e) {
         return JSON.stringify({
             ver: 1,
+            name: 'AnimoTVSlash',
             title: 'AnimoTVSlash',
             site: SITE,
             tabs: [{ name: '最新上架', ext: { path: '/anime/', page: 1 } }],
@@ -865,33 +1130,40 @@ function getConfig() {
 }
 
 async function getCards(ext) {
-    var out = ''
-    try {
-        out = await xGetcards(ext)
-    } catch (e) {
-        return JSON.stringify({ list: [diagCard('[加载失败]', errMsg(e))] })
-    }
-    var j = asJson(out)
-    if (j && j.empty) return out
-    if (j && j.list && j.list.length) return out
+    var r = await deadline(xGetcards(ext), 8000)
+    if (r.timeout) return JSON.stringify({ list: [diagCard('[加载超时]', '8 秒内未取到列表，请后退重进该分类')] })
+    if (r.err) return JSON.stringify({ list: [diagCard('[加载失败]', errMsg(r.err))] })
+    var j = asJson(r.value)
+    if (j && j.empty) return r.value
+    if (j && j.list && j.list.length) return r.value
     return JSON.stringify({ list: [diagCard('[列表为空]', (j && j.why) || diagWhy() || '站点未返回卡片')] })
 }
 
 async function getTracks(ext) {
-    try {
-        return await xGettracks(ext)
-    } catch (e) {
-        return JSON.stringify({ list: [{ title: '提示', tracks: [{ name: '[分集加载失败] ' + errMsg(e), ext: {} }] }] })
-    }
+    var r = await deadline(xGettracks(ext), 12000)
+    if (r.timeout) return JSON.stringify({ list: [{ title: '提示', tracks: [{ name: '[分集加载超时] 请返回重进', ext: {} }] }] })
+    if (r.err) return JSON.stringify({ list: [{ title: '提示', tracks: [{ name: '[分集加载失败] ' + errMsg(r.err), ext: {} }] }] })
+    return r.value
 }
 
 async function getPlayinfo(ext) {
-    try {
-        return await xGetplayinfo(ext)
-    } catch (e) {
-        return JSON.stringify({ urls: [], msg: '[播放失败] ' + errMsg(e) })
-    }
+    var r = await deadline(xGetplayinfo(ext), 17000)
+    if (r.timeout) return JSON.stringify({ urls: [], msg: '[解析超时] 上游响应慢，请重试' })
+    if (r.err) return JSON.stringify({ urls: [], msg: '[播放失败] ' + errMsg(r.err) })
+    return r.value
 }
+
+/* 兼容需要 module.exports 的宿主；纯全局函数照样可用 */
+try {
+    var __api = {
+        getConfig: getConfig,
+        getCards: getCards,
+        getTracks: getTracks,
+        getPlayinfo: getPlayinfo,
+        search: search,
+    }
+    if (typeof module !== 'undefined' && module) module.exports = __api
+} catch (e) {}
 
 async function search(ext) {
     try {
